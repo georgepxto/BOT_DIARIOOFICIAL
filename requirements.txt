@@ -1,0 +1,5 @@
+requests
+PyMuPDF
+python-telegram-bot[job-queue]
+selenium
+webdriver-manager
