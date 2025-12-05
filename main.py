@@ -129,18 +129,33 @@ async def buscar(update: Update, context: ContextTypes.DEFAULT_TYPE):
     
     for result in new_results[:10]:  # Limit to 10 results to avoid flooding
         try:
-            highlighted_pdf = process_result(result, config.TEMP_DIR)
+            process_result_data = process_result(result, config.TEMP_DIR)
+            highlighted_pdf = process_result_data.get('pdf_path')
+            pdf_url = process_result_data.get('pdf_url')
+            pages = process_result_data.get('pages', [])
             
-            pdf_link = result.get('pdf_url', 'N/A')
-            msg = (
-                f"📰 *Diário Oficial do Piauí*\n"
-                f"📅 Edição: {result['edition']}\n"
-                f"🔑 Palavra-chave: `{result['keyword']}`\n"
-                f"📝 Ocorrências: {result['matches']}\n"
-                f"📎 Link: {pdf_link}"
-            )
+            # Build message - only include link if download was successful
+            msg_lines = [
+                "📰 *Diário Oficial do Piauí*",
+                f"📅 Edição: {result['edition']}",
+                f"🔑 Palavra-chave: `{result['keyword']}`",
+                f"📝 Ocorrências: {result['matches']}"
+            ]
             
-            await context.bot.send_message(chat_id=chat_id, text=msg, parse_mode='Markdown')
+            # Add pages information if found
+            if pages:
+                pages_str = ", ".join(map(str, pages))
+                msg_lines.append(f"📖 Página(s): {pages_str}")
+            
+            # Add link if download was successful
+            if pdf_url:
+                msg_lines.append(f"📎 Link: {pdf_url}")
+            else:
+                msg_lines.append("📎 PDF: Enviado em anexo (link indisponível)")
+            
+            msg = "\n".join(msg_lines)
+            # Don't use parse_mode to avoid Markdown interpreting underscores in URLs
+            await context.bot.send_message(chat_id=chat_id, text=msg)
             
             if highlighted_pdf and os.path.exists(highlighted_pdf):
                 with open(highlighted_pdf, 'rb') as doc:
@@ -180,37 +195,40 @@ async def pesquisar(update: Update, context: ContextTypes.DEFAULT_TYPE):
         cleanup_temp()
         return
     
-    # Filter out already sent results
-    history = load_history()
-    new_results = []
-    for result in results:
-        key = f"{result['keyword']}_{result['edition']}_{result.get('pdf_path', '')}"
-        if key not in history:
-            new_results.append(result)
-            history.add(key)  # Add to set in memory to prevent duplicates within same search
-            save_to_history(key)
-    
-    if not new_results:
-        await update.message.reply_text(f"Não há novos resultados para '{search_term}' desde a última pesquisa.")
-        cleanup_temp()
-        return
-    
-    await update.message.reply_text(f"✅ Encontrados {len(new_results)} novos resultados para '{search_term}'!")
+    await update.message.reply_text(f"✅ Encontrados {len(results)} resultados para '{search_term}'!")
     
     # Limit to 10 results to avoid flooding
-    for result in new_results[:10]:
+    for result in results[:10]:
         try:
-            highlighted_pdf = process_result(result, config.TEMP_DIR)
+            process_result_data = process_result(result, config.TEMP_DIR)
+            highlighted_pdf = process_result_data.get('pdf_path')
+            pdf_url = process_result_data.get('pdf_url')
+            pages = process_result_data.get('pages', [])
             
-            pdf_link = result.get('pdf_url', 'N/A')
-            msg = (
-                f"📰 *Diário Oficial do Piauí*\n"
-                f"📅 Edição: {result['edition']}\n"
-                f"🔑 Termo: `{result['keyword']}`\n"
-                f"📎 Link: {pdf_link}"
-            )
+            logger.info(f"Result from process_result - pdf_url: {pdf_url}")
+            logger.info(f"Original result pdf_url: {result.get('pdf_url')}")
             
-            await context.bot.send_message(chat_id=chat_id, text=msg, parse_mode='Markdown')
+            # Build message - only include link if download was successful
+            msg_lines = [
+                "📰 *Diário Oficial do Piauí*",
+                f"📅 Edição: {result['edition']}",
+                f"🔑 Termo: `{result['keyword']}`"
+            ]
+            
+            # Add pages information if found
+            if pages:
+                pages_str = ", ".join(map(str, pages))
+                msg_lines.append(f"📖 Página(s): {pages_str}")
+            
+            # Add link if download was successful
+            if pdf_url:
+                msg_lines.append(f"📎 Link: {pdf_url}")
+            else:
+                msg_lines.append("📎 PDF: Enviado em anexo (link indisponível)")
+            
+            msg = "\n".join(msg_lines)
+            # Don't use parse_mode to avoid Markdown interpreting underscores in URLs
+            await context.bot.send_message(chat_id=chat_id, text=msg)
             
             if highlighted_pdf and os.path.exists(highlighted_pdf):
                 with open(highlighted_pdf, 'rb') as doc:
@@ -337,21 +355,38 @@ async def check_updates(context: ContextTypes.DEFAULT_TYPE):
     
     for result in new_results:
         try:
-            highlighted_pdf = process_result(result, config.TEMP_DIR)
+            process_result_data = process_result(result, config.TEMP_DIR)
+            highlighted_pdf = process_result_data.get('pdf_path')
+            pdf_url = process_result_data.get('pdf_url')
+            pages = process_result_data.get('pages', [])
             
-            pdf_link = result.get('pdf_url', 'N/A')
-            msg = (
-                f"🚨 *Nova publicação encontrada!*\n\n"
-                f"📰 *Diário Oficial do Piauí*\n"
-                f"📅 Edição: {result['edition']}\n"
-                f"🔑 Palavra-chave: `{result['keyword']}`\n"
-                f"📝 Ocorrências: {result['matches']}\n"
-                f"📎 Link: {pdf_link}"
-            )
+            # Build message - only include link if download was successful
+            msg_lines = [
+                "🚨 *Nova publicação encontrada!*",
+                "",
+                "📰 *Diário Oficial do Piauí*",
+                f"📅 Edição: {result['edition']}",
+                f"🔑 Palavra-chave: `{result['keyword']}`",
+                f"📝 Ocorrências: {result['matches']}"
+            ]
+            
+            # Add pages information if found
+            if pages:
+                pages_str = ", ".join(map(str, pages))
+                msg_lines.append(f"📖 Página(s): {pages_str}")
+            
+            # Add link if download was successful
+            if pdf_url:
+                msg_lines.append(f"📎 Link: {pdf_url}")
+            else:
+                msg_lines.append("📎 PDF: Enviado em anexo (link indisponível)")
+            
+            msg = "\n".join(msg_lines)
             
             for chat_id in subscribers:
                 try:
-                    await context.bot.send_message(chat_id=chat_id, text=msg, parse_mode='Markdown')
+                    # Don't use parse_mode to avoid Markdown interpreting underscores in URLs
+                    await context.bot.send_message(chat_id=chat_id, text=msg)
                     
                     if highlighted_pdf and os.path.exists(highlighted_pdf):
                         with open(highlighted_pdf, 'rb') as doc:
@@ -403,12 +438,11 @@ def main():
     # Add scheduled job
     job_queue = application.job_queue
     
+    # Run initial check after 10 seconds (to give bot time to connect)
+    job_queue.run_once(check_updates, 10)
+    
     # Brasilia timezone (UTC-3)
     brasilia_tz = timezone(timedelta(hours=-3))
-    
-    # Run initial search after 10 seconds
-    logger.info("Bot iniciado! Pesquisa de inicialização começará em 10 segundos...")
-    job_queue.run_once(check_updates, 10)
     
     # Run daily at noon (12:00) Brasilia time
     noon_brasilia = time(hour=12, minute=0, second=0, tzinfo=brasilia_tz)

@@ -91,16 +91,65 @@ def search_diario(keyword):
                 for link in pdf_links:
                     href = link.get_attribute("href")
                     if href and "files/diarios/anexo" in href:
-                        pdf_url = href
+                        # Ensure URL is absolute (has protocol and domain)
+                        if href.startswith("http"):
+                            pdf_url = href
+                        elif href.startswith("/"):
+                            pdf_url = f"https://www.diario.pi.gov.br{href}"
+                        else:
+                            pdf_url = f"https://www.diario.pi.gov.br/doe/{href}"
                         break
                 
                 if pdf_url:
+                    # Extract UUID and reconstruct the correct filename
+                    # The URL format is: https://www.diario.pi.gov.br/doe/files/diarios/anexo/{UUID}/{FILENAME}
+                    uuid = ""
+                    if "/anexo/" in pdf_url:
+                        parts = pdf_url.split("/anexo/")
+                        if len(parts) == 2:
+                            uuid = parts[1].split("/")[0]
+                    
+                    # Extract edition number and year from edition_text
+                    # Format: "134 de 15/07/2025, em ATAS." or similar
+                    # First extract just the edition number (before " de ")
+                    edition_number = edition_text.split(" de ")[0].strip() if " de " in edition_text else edition_text
+                    
+                    # Extract year from date (format: DD/MM/YYYY)
+                    year = ""
+                    if " de " in edition_text:
+                        # Get the part after " de " which contains the date
+                        date_section = edition_text.split(" de ")[1]  # "15/07/2025, em ATAS." or similar
+                        # Extract only the date part (DD/MM/YYYY) - first 10 characters
+                        date_match = date_section[:10] if len(date_section) >= 10 else date_section
+                        if "/" in date_match:
+                            parts_date = date_match.split("/")
+                            if len(parts_date) == 3:
+                                year = parts_date[2]  # Get year (YYYY)
+                    
+                    # FILTER: Skip editions before 2024 (they are not available on the server)
+                    if year and int(year) < 2024:
+                        logger.info(f"Skipping edition {edition_number} de {year} (only 2024+ editions are available)")
+                        continue
+                    
+                    # Construct the correct filename: DOEPI_<edition>_<year>.pdf
+                    if edition_number and year and edition_number != "":
+                        correct_filename = f"DOEPI_{edition_number}_{year}.pdf"
+                        if uuid:
+                            pdf_url = f"https://www.diario.pi.gov.br/doe/files/diarios/anexo/{uuid}/{correct_filename}"
+                            logger.info(f"Reconstructed URL: {pdf_url}")
+                    else:
+                        # Fallback: extract filename from URL
+                        correct_filename = pdf_url.split("/")[-1] if "/" in pdf_url else ""
+                    
+                    logger.info(f"Edition: {edition_text} | Edition#: {edition_number} | Year: {year} | UUID: {uuid}")
+                    logger.info(f"Final URL to use: {pdf_url}")
+                    
                     result = {
                         "keyword": keyword,
                         "edition": edition_text,
                         "matches": keyword,
                         "pdf_url": pdf_url,
-                        "pdf_path": pdf_url.split("/anexo/")[-1] if "/anexo/" in pdf_url else ""
+                        "pdf_path": correct_filename
                     }
                     results.append(result)
                     
