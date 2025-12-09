@@ -60,7 +60,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"/pesquisar - Pesquisar termo específico\n"
             f"/adicionar - Adicionar palavra-chave\n"
             f"/remover - Remover palavra-chave\n"
-            f"/listar - Listar suas palavras-chave\n\n"
+            f"/palavras - Listar suas palavras-chave\n\n"
             f"⏰ Pesquisa automática: *12:00 (Brasília)*",
             parse_mode='Markdown'
         )
@@ -84,34 +84,31 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handler for /help command - show all available commands."""
     chat_id = update.effective_chat.id
-    keywords_count = len(get_user_keywords(chat_id))
+    keywords = get_user_keywords(chat_id)
+    active_users = get_all_active_users()
+    
+    # Build keywords list
+    if keywords:
+        keywords_list = "\n".join([f"• {kw}" for kw in keywords])
+    else:
+        keywords_list = "_Nenhuma palavra cadastrada_"
     
     help_text = (
-        "🤖 *Bot do Diário Oficial do Piauí*\n"
-        "━━━━━━━━━━━━━━━━━━━━━━\n\n"
-        "📝 *COMANDOS DE BUSCA:*\n\n"
-        "🔹 /buscar\n"
-        "   Realiza busca manual com suas palavras-chave.\n\n"
-        "🔹 /pesquisar <termo>\n"
-        "   Pesquisa um termo específico (não precisa estar cadastrado).\n"
-        "   _Exemplo: /pesquisar Prefeitura de Teresina_\n\n"
-        "━━━━━━━━━━━━━━━━━━━━━━\n"
-        "⚙️ *GERENCIAR SUAS PALAVRAS-CHAVE:*\n\n"
-        "🔹 /adicionar <termo>\n"
-        "   Adiciona uma palavra-chave às suas buscas.\n"
-        "   _Exemplo: /adicionar Minha Empresa LTDA_\n\n"
-        "🔹 /remover <termo>\n"
-        "   Remove uma palavra-chave da sua lista.\n"
-        "   _Exemplo: /remover Minha Empresa LTDA_\n\n"
-        "🔹 /listar\n"
-        "   Lista todas as suas palavras-chave.\n\n"
-        "━━━━━━━━━━━━━━━━━━━━━━\n"
-        "ℹ️ *INFORMAÇÕES:*\n\n"
-        "🔹 /start - Iniciar/reiniciar o bot\n"
-        "🔹 /help - Mostrar esta ajuda\n\n"
-        "━━━━━━━━━━━━━━━━━━━━━━\n"
-        f"📊 *Suas palavras-chave:* {keywords_count}\n"
-        "⏰ *Pesquisa automática:* Diária às 12:00 (Brasília)"
+        "🏛️ *Bot do Diário Oficial do Piauí*\n\n"
+        "Bem-vindo! Este bot pesquisa palavras-chave no Diário Oficial do Estado do Piauí.\n\n"
+        "*Comandos disponíveis:*\n"
+        "/start - Exibe mensagem de boas-vindas\n"
+        "/help - Mostra esta ajuda\n"
+        "/buscar - Busca suas palavras-chave cadastradas\n"
+        "/pesquisar <termo> - Pesquisa um termo específico\n"
+        "/adicionar <termo> - Adiciona uma palavra-chave\n"
+        "/remover <termo> - Remove uma palavra-chave\n"
+        "/palavras - Lista suas palavras-chave\n\n"
+        "*Suas palavras-chave atuais:*\n"
+        f"{keywords_list}\n\n"
+        "⏰ *Pesquisa automática:* Diariamente às 12:00\n"
+        f"👥 *Usuários ativos:* {len(active_users)}\n\n"
+        "Use /buscar para pesquisar agora!"
     )
     
     await update.message.reply_text(help_text, parse_mode='Markdown')
@@ -334,8 +331,8 @@ async def remover(update: Update, context: ContextTypes.DEFAULT_TYPE):
             parse_mode='Markdown'
         )
 
-async def listar(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Handler for /listar command - list user's keywords."""
+async def palavras(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Handler for /palavras command - list user's keywords."""
     chat_id = update.effective_chat.id
     keywords = get_user_keywords(chat_id)
     
@@ -483,7 +480,7 @@ def main():
     application.add_handler(CommandHandler("pesquisar", pesquisar))
     application.add_handler(CommandHandler("adicionar", adicionar))
     application.add_handler(CommandHandler("remover", remover))
-    application.add_handler(CommandHandler("listar", listar))
+    application.add_handler(CommandHandler("palavras", palavras))
 
     # Add scheduled job
     job_queue = application.job_queue

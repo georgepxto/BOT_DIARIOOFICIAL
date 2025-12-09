@@ -28,11 +28,15 @@ wheels/
 
 # Project specific
 temp/
-bot.log
+
+# Logs
 *.log
+bot.log
+
+# Local data (Railway persistent storage)
+users_data.json
 notified_history.txt
 subscribers.txt
-keywords.txt
 *.log
 bot.log
 .env
