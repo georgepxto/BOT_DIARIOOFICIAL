@@ -28,6 +28,11 @@ wheels/
 
 # Project specific
 temp/
+bot.log
+*.log
+notified_history.txt
+subscribers.txt
+keywords.txt
 *.log
 bot.log
 .env
