@@ -1,7 +1,7 @@
 import os
 import logging
 import shutil
-from datetime import time, timezone, timedelta
+from datetime import time, timezone, timedelta, datetime
 from telegram import Update
 from telegram.ext import Application, CommandHandler, ContextTypes
 
@@ -35,6 +35,61 @@ def save_to_history(item_key):
     """Save a result key to history."""
     with open(config.HISTORY_FILE, "a", encoding='utf-8') as f:
         f.write(f"{item_key}\n")
+
+def is_valid_date(edition_text):
+    """Check if the edition date is valid (not in the future)."""
+    try:
+        # Extract date from edition text (format: "23 de 03/02/2026, em 'EDITAIS'.")
+        if " de " in edition_text:
+            date_part = edition_text.split(" de ")[1].split(",")[0].strip()  # Get "03/02/2026"
+            # Parse date (DD/MM/YYYY)
+            date_obj = datetime.strptime(date_part, "%d/%m/%Y")
+            today = datetime.now()
+            
+            # Allow dates up to today, but not future dates
+            if date_obj.date() > today.date():
+                logger.warning(f"Blocking future date: {date_part} from edition: {edition_text}")
+                return False
+        return True
+    except Exception as e:
+        logger.error(f"Error validating date from '{edition_text}': {e}")
+        return True  # If we can't parse it, allow it through
+
+MAX_RESULTS_PER_SEARCH = 10
+
+def result_key(result):
+    return f"{result['keyword']}_{result['edition']}_{result.get('pdf_path', '')}"
+
+async def send_publication(bot, chat_id, result, data, title=None):
+    """Send the notification message and the PDF for a verified result."""
+    msg_lines = [title, ""] if title else []
+    msg_lines += [
+        "📰 Diário Oficial do Piauí",
+        f"📅 Edição: {result['edition']}",
+        f"🔑 Palavra-chave: {result['keyword']}",
+    ]
+    if data.get("occurrences"):
+        msg_lines.append(f"📝 Ocorrências: {data['occurrences']}")
+    if data.get("pages"):
+        msg_lines.append(f"📖 Página(s): {', '.join(map(str, data['pages']))}")
+    if data.get("status") == "no_text":
+        msg_lines.append("⚠️ PDF sem texto pesquisável: não foi possível confirmar o termo, confira manualmente.")
+    if data.get("pdf_url"):
+        msg_lines.append(f"📎 Link: {data['pdf_url']}")
+
+    await bot.send_message(chat_id=chat_id, text="\n".join(msg_lines))
+
+    pdf_path = data.get("pdf_path")
+    if pdf_path and os.path.exists(pdf_path):
+        caption = (f"PDF com '{result['keyword']}' destacado" if data.get("status") == "found"
+                   else "PDF original (sem destaque)")
+        with open(pdf_path, 'rb') as doc:
+            await bot.send_document(chat_id=chat_id, document=doc, caption=caption)
+
+def discarded_note(discarded):
+    if not discarded:
+        return ""
+    return f"\n{discarded} resultado(s) do site descartado(s): o termo exato não aparece no PDF."
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handler for the /start command."""
@@ -137,63 +192,45 @@ async def buscar(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("Nenhum resultado encontrado para as palavras-chave.")
         return
     
-    # Filter out already sent results
     history = load_history()
-    new_results = []
+    candidates = []
     for result in results:
-        key = f"{result['keyword']}_{result['edition']}_{result.get('pdf_path', '')}"
+        key = result_key(result)
         if key not in history:
-            new_results.append(result)
-            history.add(key)  # Add to set in memory to prevent duplicates within same search
-            save_to_history(key)
+            history.add(key)
+            candidates.append(result)
     
-    if not new_results:
+    if not candidates:
         await update.message.reply_text("Não há novos resultados desde a última busca.")
         return
     
-    await update.message.reply_text(f"✅ Encontrados {len(new_results)} novos resultados! Processando...")
+    await update.message.reply_text(
+        f"🔎 O site retornou {len(candidates)} nova(s) edição(ões). Conferindo o termo em cada PDF..."
+    )
     
-    for result in new_results[:10]:  # Limit to 10 results to avoid flooding
+    sent = 0
+    discarded = 0
+    for result in candidates:
+        if sent >= MAX_RESULTS_PER_SEARCH:
+            break
         try:
-            process_result_data = process_result(result, config.TEMP_DIR)
-            highlighted_pdf = process_result_data.get('pdf_path')
-            pdf_url = process_result_data.get('pdf_url')
-            pages = process_result_data.get('pages', [])
-            
-            # Build message - only include link if download was successful
-            msg_lines = [
-                "📰 *Diário Oficial do Piauí*",
-                f"📅 Edição: {result['edition']}",
-                f"🔑 Palavra-chave: `{result['keyword']}`",
-                f"📝 Ocorrências: {result['matches']}"
-            ]
-            
-            # Add pages information if found
-            if pages:
-                pages_str = ", ".join(map(str, pages))
-                msg_lines.append(f"📖 Página(s): {pages_str}")
-            
-            # Add link if download was successful
-            if pdf_url:
-                msg_lines.append(f"📎 Link: {pdf_url}")
-            else:
-                msg_lines.append("📎 PDF: Enviado em anexo (link indisponível)")
-            
-            msg = "\n".join(msg_lines)
-            # Don't use parse_mode to avoid Markdown interpreting underscores in URLs
-            await context.bot.send_message(chat_id=chat_id, text=msg)
-            
-            if highlighted_pdf and os.path.exists(highlighted_pdf):
-                with open(highlighted_pdf, 'rb') as doc:
-                    await context.bot.send_document(chat_id=chat_id, document=doc, 
-                        caption=f"PDF com '{result['keyword']}' destacado")
-                    
+            data = process_result(result, config.TEMP_DIR)
+            if data["status"] == "download_failed":
+                logger.warning(f"Download failed, will retry later: {result_key(result)}")
+                continue
+            save_to_history(result_key(result))
+            if data["status"] == "not_found":
+                discarded += 1
+                continue
+            await send_publication(context.bot, chat_id, result, data)
+            sent += 1
         except Exception as e:
             logger.error(f"Error processing result: {e}")
     
-    # Cleanup
     cleanup_temp()
-    await update.message.reply_text("✅ Busca concluída!")
+    await update.message.reply_text(
+        f"✅ Busca concluída! {sent} publicação(ões) confirmada(s).{discarded_note(discarded)}"
+    )
 
 async def pesquisar(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handler for /pesquisar <termo> command - search for a specific term."""
@@ -221,51 +258,32 @@ async def pesquisar(update: Update, context: ContextTypes.DEFAULT_TYPE):
         cleanup_temp()
         return
     
-    await update.message.reply_text(f"✅ Encontrados {len(results)} resultados para '{search_term}'!")
+    await update.message.reply_text(
+        f"🔎 O site retornou {len(results)} edição(ões) para '{search_term}'. Conferindo o termo em cada PDF..."
+    )
     
-    # Limit to 10 results to avoid flooding
-    for result in results[:10]:
+    sent = 0
+    discarded = 0
+    for result in results:
+        if sent >= MAX_RESULTS_PER_SEARCH:
+            break
         try:
-            process_result_data = process_result(result, config.TEMP_DIR)
-            highlighted_pdf = process_result_data.get('pdf_path')
-            pdf_url = process_result_data.get('pdf_url')
-            pages = process_result_data.get('pages', [])
-            
-            logger.info(f"Result from process_result - pdf_url: {pdf_url}")
-            logger.info(f"Original result pdf_url: {result.get('pdf_url')}")
-            
-            # Build message - only include link if download was successful
-            msg_lines = [
-                "📰 *Diário Oficial do Piauí*",
-                f"📅 Edição: {result['edition']}",
-                f"🔑 Termo: `{result['keyword']}`"
-            ]
-            
-            # Add pages information if found
-            if pages:
-                pages_str = ", ".join(map(str, pages))
-                msg_lines.append(f"📖 Página(s): {pages_str}")
-            
-            # Add link if download was successful
-            if pdf_url:
-                msg_lines.append(f"📎 Link: {pdf_url}")
-            else:
-                msg_lines.append("📎 PDF: Enviado em anexo (link indisponível)")
-            
-            msg = "\n".join(msg_lines)
-            # Don't use parse_mode to avoid Markdown interpreting underscores in URLs
-            await context.bot.send_message(chat_id=chat_id, text=msg)
-            
-            if highlighted_pdf and os.path.exists(highlighted_pdf):
-                with open(highlighted_pdf, 'rb') as doc:
-                    await context.bot.send_document(chat_id=chat_id, document=doc, 
-                        caption=f"PDF com '{result['keyword']}' destacado")
-                    
+            data = process_result(result, config.TEMP_DIR)
+            if data["status"] == "download_failed":
+                logger.warning(f"Download failed: {result_key(result)}")
+                continue
+            if data["status"] == "not_found":
+                discarded += 1
+                continue
+            await send_publication(context.bot, chat_id, result, data)
+            sent += 1
         except Exception as e:
             logger.error(f"Error processing result: {e}")
     
     cleanup_temp()
-    await update.message.reply_text("✅ Pesquisa concluída!")
+    await update.message.reply_text(
+        f"✅ Pesquisa concluída! {sent} publicação(ões) confirmada(s).{discarded_note(discarded)}"
+    )
 
 async def adicionar(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handler for /adicionar <termo> command - add a keyword for this user."""
@@ -378,83 +396,72 @@ async def check_updates(context: ContextTypes.DEFAULT_TYPE):
     history = load_history()
     results = search_all_keywords(unique_keywords)
     
+    # Filter out invalid dates (future dates)
+    valid_results = []
+    for result in results:
+        if is_valid_date(result['edition']):
+            valid_results.append(result)
+        else:
+            logger.warning(f"Filtered out result with invalid/future date: {result['edition']}")
+    
+    results = valid_results
+    
     # Track results per user
-    user_results = {chat_id: [] for chat_id in active_users}
+    sent_per_user = {chat_id: 0 for chat_id in active_users}
+    total_sent = 0
+    discarded = 0
+    seen = set()
     
     for result in results:
-        keyword_lower = result['keyword'].lower()
+        key = result_key(result)
+        if key in history or key in seen:
+            continue
+        seen.add(key)
         
-        # Create unique key for this result
-        key = f"{result['keyword']}_{result['edition']}_{result.get('pdf_path', '')}"
-        if key in history:
-            continue  # Skip already notified
+        keyword_data = keywords_map.get(result['keyword'].lower())
+        recipients = [c for c in keyword_data["users"] if c in sent_per_user] if keyword_data else []
+        if not recipients:
+            continue
+        
+        try:
+            data = process_result(result, config.TEMP_DIR)
+        except Exception as e:
+            logger.error(f"Error processing result {key}: {e}")
+            continue
+        
+        if data["status"] == "download_failed":
+            logger.warning(f"Download failed, will retry on next check: {key}")
+            continue
         
         history.add(key)
         save_to_history(key)
         
-        # Find which users want this keyword
-        if keyword_lower in keywords_map:
-            for chat_id in keywords_map[keyword_lower]["users"]:
-                if chat_id in user_results:
-                    user_results[chat_id].append(result)
-    
-    # Process and send results to each user
-    total_sent = 0
-    for chat_id, user_result_list in user_results.items():
-        if not user_result_list:
-            try:
-                await context.bot.send_message(chat_id=chat_id, text="✅ Pesquisa automática concluída. Nenhum novo resultado para suas palavras-chave.")
-            except Exception as e:
-                logger.error(f"Failed to send completion message to {chat_id}: {e}")
+        if data["status"] == "not_found":
+            discarded += 1
+            logger.info(f"Discarded false positive: {key}")
             continue
         
-        for result in user_result_list:
+        logger.info(f"New result to notify: {key}")
+        for chat_id in recipients:
             try:
-                process_result_data = process_result(result, config.TEMP_DIR)
-                highlighted_pdf = process_result_data.get('pdf_path')
-                pdf_url = process_result_data.get('pdf_url')
-                pages = process_result_data.get('pages', [])
-                
-                # Build message
-                msg_lines = [
-                    "🚨 *Nova publicação encontrada!*",
-                    "",
-                    "📰 *Diário Oficial do Piauí*",
-                    f"📅 Edição: {result['edition']}",
-                    f"🔑 Palavra-chave: {result['keyword']}",
-                    f"📝 Ocorrências: {result['matches']}"
-                ]
-                
-                if pages:
-                    pages_str = ", ".join(map(str, pages))
-                    msg_lines.append(f"📖 Página(s): {pages_str}")
-                
-                if pdf_url:
-                    msg_lines.append(f"📎 Link: {pdf_url}")
-                else:
-                    msg_lines.append("📎 PDF: Enviado em anexo (link indisponível)")
-                
-                msg = "\n".join(msg_lines)
-                
-                await context.bot.send_message(chat_id=chat_id, text=msg)
-                
-                if highlighted_pdf and os.path.exists(highlighted_pdf):
-                    with open(highlighted_pdf, 'rb') as doc:
-                        await context.bot.send_document(chat_id=chat_id, document=doc,
-                            caption=f"PDF com '{result['keyword']}' destacado")
-                
+                await send_publication(context.bot, chat_id, result, data, title="🚨 Nova publicação encontrada!")
+                sent_per_user[chat_id] += 1
                 total_sent += 1
-                
             except Exception as e:
                 logger.error(f"Error sending result to {chat_id}: {e}")
-        
+    
+    for chat_id, count in sent_per_user.items():
+        if count:
+            text = f"✅ Pesquisa automática concluída! {count} novo(s) resultado(s) encontrado(s)."
+        else:
+            text = "✅ Pesquisa automática concluída. Nenhum novo resultado para suas palavras-chave."
         try:
-            await context.bot.send_message(chat_id=chat_id, text=f"✅ Pesquisa automática concluída! {len(user_result_list)} novos resultados encontrados.")
+            await context.bot.send_message(chat_id=chat_id, text=text)
         except Exception as e:
             logger.error(f"Failed to send completion message to {chat_id}: {e}")
     
     cleanup_temp()
-    logger.info(f"Scheduled check finished. Total notifications sent: {total_sent}")
+    logger.info(f"Scheduled check finished. Notifications sent: {total_sent}, false positives discarded: {discarded}")
 
 def cleanup_temp():
     """Clean up temporary files."""

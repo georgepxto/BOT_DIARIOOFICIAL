@@ -3,6 +3,7 @@ import re
 import requests
 import fitz  # PyMuPDF
 import logging
+import unicodedata
 import urllib3
 from urllib.parse import urlparse
 
@@ -103,96 +104,126 @@ def validate_url(url):
     # This is more reliable than trying to validate it separately
     return True
 
+def normalize_text(text):
+    text = unicodedata.normalize("NFKD", text)
+    return "".join(c for c in text if c.isalnum()).casefold()
+
+def find_keyword_on_page(page, keyword_norm):
+    """
+    Returns a list of matches; each match is the list of word rectangles that form it.
+    Matching ignores accents, case, punctuation, spacing and line-break hyphenation,
+    but must start and end exactly on word boundaries.
+    """
+    words = page.get_text("words")
+    starts, ends, parts = {}, {}, []
+    pos = 0
+    for idx, w in enumerate(words):
+        n = normalize_text(w[4])
+        if not n:
+            continue
+        starts[pos] = idx
+        pos += len(n)
+        ends[pos] = idx
+        parts.append(n)
+
+    stream = "".join(parts)
+    matches = []
+    i = stream.find(keyword_norm)
+    while i != -1:
+        j = i + len(keyword_norm)
+        if i in starts and j in ends:
+            matches.append([fitz.Rect(w[:4]) for w in words[starts[i]:ends[j] + 1]])
+        i = stream.find(keyword_norm, i + 1)
+    return matches, bool(parts)
+
 def highlight_keyword_in_pdf(input_path, output_path, keyword):
     """
-    Opens a PDF, highlights all occurrences of the keyword, and saves to output_path.
-    Returns dict with output path, pages found, and whether keyword was found.
+    Searches the keyword in the PDF and highlights every occurrence.
+    status: "found", "not_found" (PDF has text but not the keyword),
+    "no_text" (no searchable text, can't verify) or "error".
     """
+    keyword_norm = normalize_text(keyword)
     try:
         doc = fitz.open(input_path)
-        found = False
-        pages_with_keyword = set()
-        
-        for page_num in range(len(doc)):
-            page = doc[page_num]
-            # Search for the keyword (case insensitive)
-            text_instances = page.search_for(keyword, quads=True)
-            
-            if text_instances:
-                pages_with_keyword.add(page_num + 1)  # +1 because page numbering starts at 0
-            
-            for inst in text_instances:
-                # Add highlight annotation
-                highlight = page.add_highlight_annot(inst)
-                highlight.set_colors(stroke=(1, 1, 0))  # Yellow
+    except Exception as e:
+        logger.error(f"Error opening PDF {input_path}: {e}")
+        return {"status": "error", "path": None, "pages": [], "occurrences": 0}
+
+    try:
+        pages_with_keyword = []
+        occurrences = 0
+        has_text = False
+
+        for page_num, page in enumerate(doc):
+            matches, page_has_text = find_keyword_on_page(page, keyword_norm)
+            has_text = has_text or page_has_text
+            if not matches:
+                continue
+            pages_with_keyword.append(page_num + 1)
+            occurrences += len(matches)
+            for rects in matches:
+                highlight = page.add_highlight_annot(rects)
+                highlight.set_colors(stroke=(1, 1, 0))
                 highlight.update()
-                found = True
-        
-        if found:
+
+        if occurrences:
             doc.save(output_path)
-            logger.info(f"Highlighted '{keyword}' in PDF (pages: {sorted(pages_with_keyword)}), saved to {output_path}")
-            doc.close()
-            return {
-                "path": output_path,
-                "found": True,
-                "pages": sorted(list(pages_with_keyword))
-            }
-        else:
-            # Even if highlighting failed, return the pages where the keyword was found
-            logger.info(f"Keyword '{keyword}' not found in PDF for highlighting")
-            doc.close()
-            return {
-                "path": None,
-                "found": False,
-                "pages": sorted(list(pages_with_keyword))
-            }
-            
+            logger.info(f"Highlighted '{keyword}' {occurrences}x in PDF (pages: {pages_with_keyword}), saved to {output_path}")
+            return {"status": "found", "path": output_path, "pages": pages_with_keyword, "occurrences": occurrences}
+
+        if not has_text:
+            logger.warning(f"PDF {input_path} has no searchable text; cannot verify '{keyword}'")
+            return {"status": "no_text", "path": None, "pages": [], "occurrences": 0}
+
+        logger.info(f"Keyword '{keyword}' not found in PDF text: discarding as false positive")
+        return {"status": "not_found", "path": None, "pages": [], "occurrences": 0}
     except Exception as e:
         logger.error(f"Error processing PDF: {e}")
-        return {
-            "path": None,
-            "found": False,
-            "pages": []
-        }
+        return {"status": "error", "path": None, "pages": [], "occurrences": 0}
+    finally:
+        doc.close()
 
 def process_result(result, temp_dir):
     """
-    Downloads PDF for a search result and highlights the keyword.
-    Returns dict with highlighted PDF path, actual download URL, and pages where keyword was found.
+    Downloads the PDF of a search result and checks that the keyword really is in it.
+    Returns dict with status, PDF path to send, download URL, pages and occurrence count.
+    status: "found", "not_found", "no_text" or "download_failed".
     """
+    empty = {"status": "download_failed", "pdf_path": None, "pdf_url": None, "pages": [], "occurrences": 0}
     if not result.get("pdf_url"):
-        return {"pdf_path": None, "pdf_url": None, "pages": []}
-    
+        return empty
+
     keyword = result["keyword"]
     edition = sanitize_filename(result["edition"])
-    
-    # Download original PDF
+
     original_pdf = os.path.join(temp_dir, f"original_{edition}.pdf")
     download_success, actual_url = download_pdf(result["pdf_url"], original_pdf)
-    
-    if not download_success:
-        # If download failed, don't return any URL
-        return {"pdf_path": None, "pdf_url": None, "pages": []}
-    
-    # Ensure we have a valid URL from the download
-    if not actual_url:
-        return {"pdf_path": None, "pdf_url": None, "pages": []}
-    
-    # Create highlighted version
+    if not download_success or not actual_url:
+        return empty
+
     keyword_safe = sanitize_filename(keyword)
     highlighted_pdf = os.path.join(temp_dir, f"highlighted_{keyword_safe}_{edition}.pdf")
     highlight_result = highlight_keyword_in_pdf(original_pdf, highlighted_pdf, keyword)
-    
-    # Return highlighted PDF if successful, otherwise return original PDF
-    if highlight_result.get("found"):
-        return {
-            "pdf_path": highlight_result["path"],
-            "pdf_url": actual_url,
-            "pages": highlight_result["pages"]
-        }
+    status = highlight_result["status"]
+
+    if status == "error":
+        status = "no_text"
+
+    if status == "found":
+        pdf_path = highlight_result["path"]
+    elif status == "no_text":
+        pdf_path = original_pdf
     else:
-        return {
-            "pdf_path": original_pdf,
-            "pdf_url": actual_url,
-            "pages": highlight_result.get("pages", [])
-        }
+        pdf_path = None
+        try:
+            os.remove(original_pdf)
+        except OSError:
+            pass
+
+    return {
+        "status": status,
+        "pdf_path": pdf_path,
+        "pdf_url": actual_url,
+        "pages": highlight_result["pages"],
+        "occurrences": highlight_result["occurrences"],
+    }
